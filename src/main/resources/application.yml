@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: couchbase-view-backend
+
+viewer:
+  cache-build:
+    concurrency: 32
+
+server:
+  port: 8090
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  endpoint:
+    health:
+      show-details: when_authorized
+    prometheus:
+      enabled: true
+
+logging:
+  level:
+    com.codelry.util.viewer: INFO
