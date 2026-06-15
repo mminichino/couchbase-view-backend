@@ -6,6 +6,7 @@ import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.Bucket;
 import com.couchbase.client.java.manager.collection.CollectionManager;
 import com.couchbase.client.java.manager.query.CollectionQueryIndexManager;
+import com.couchbase.client.java.manager.query.CreatePrimaryQueryIndexOptions;
 import com.couchbase.client.java.manager.query.CreateQueryIndexOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,7 +39,9 @@ public class IndexService {
     }
 
     public Mono<Void> clearCacheCollection(CollectionLocation location) {
-        return recreateCollection(location);
+        return prepareCollection(location)
+                .then(dropAllIndexes(location))
+                .then(deleteAllDocuments(location));
     }
 
     public Mono<Void> dropAllIndexes(CollectionLocation location) {
@@ -65,18 +68,37 @@ public class IndexService {
                 }).subscribeOn(Schedulers.boundedElastic()));
     }
 
-    private Mono<Void> recreateCollection(CollectionLocation location) {
+    private Mono<Void> prepareCollection(CollectionLocation location) {
         return Mono.fromRunnable(() -> {
                     long start = System.nanoTime();
                     Cluster cluster = connectionService.requireCluster();
                     CollectionManager collections = cluster.bucket(location.bucket()).collections();
-                    try {
-                        collections.dropCollection(location.scope(), location.collection());
-                    } catch (Exception e) {
-                        log.debug("Cache collection did not exist or could not be dropped: {}", e.getMessage());
+                    if (!collectionExists(collections, location)) {
+                        try {
+                            collections.createCollection(location.scope(), location.collection());
+                        } catch (Exception e) {
+                            if (!collectionExists(collections, location)) {
+                                throw e;
+                            }
+                            log.debug("Cache collection already exists after create: {}", e.getMessage());
+                        }
                     }
-                    collections.createCollection(location.scope(), location.collection());
-                    metrics.recordDuration("recreate_collection", location.collection(),
+                    waitUntilCollectionState(collections, location, true);
+                    waitUntilCollectionUsable(cluster, location);
+                    metrics.recordDuration("prepare_collection", location.collection(),
+                            (System.nanoTime() - start) / 1_000_000);
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .then();
+    }
+
+    private Mono<Void> deleteAllDocuments(CollectionLocation location) {
+        return Mono.fromRunnable(() -> {
+                    long start = System.nanoTime();
+                    Cluster cluster = connectionService.requireCluster();
+                    ensurePrimaryIndex(location);
+                    cluster.query("DELETE FROM " + location.keyspace());
+                    metrics.recordDuration("clear_documents", location.collection(),
                             (System.nanoTime() - start) / 1_000_000);
                 })
                 .subscribeOn(Schedulers.boundedElastic())
@@ -115,10 +137,66 @@ public class IndexService {
         metrics.recordDuration("create_index", location.collection(), (System.nanoTime() - start) / 1_000_000);
     }
 
+    private void ensurePrimaryIndex(CollectionLocation location) {
+        CollectionQueryIndexManager indexManager = indexManager(location);
+        indexManager.createPrimaryIndex(
+                CreatePrimaryQueryIndexOptions.createPrimaryQueryIndexOptions().ignoreIfExists(true)
+        );
+        indexManager.watchIndexes(List.of("#primary"), Duration.ofMinutes(5));
+    }
+
     private CollectionQueryIndexManager indexManager(CollectionLocation location) {
         Cluster cluster = connectionService.requireCluster();
         Bucket bucket = cluster.bucket(location.bucket());
         return bucket.scope(location.scope()).collection(location.collection()).queryIndexes();
+    }
+
+    private static void waitUntilCollectionState(
+            CollectionManager collections,
+            CollectionLocation location,
+            boolean expectedExists
+    ) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (collectionExists(collections, location) == expectedExists) {
+                return;
+            }
+            sleepBriefly();
+        }
+        throw new IllegalStateException("Timed out waiting for collection " + location.keyspace()
+                + " exists=" + expectedExists);
+    }
+
+    private static boolean collectionExists(CollectionManager collections, CollectionLocation location) {
+        return collections.getAllScopes().stream()
+                .filter(scope -> scope.name().equals(location.scope()))
+                .flatMap(scope -> scope.collections().stream())
+                .anyMatch(collection -> collection.name().equals(location.collection()));
+    }
+
+    private static void waitUntilCollectionUsable(Cluster cluster, CollectionLocation location) {
+        var collection = cluster.bucket(location.bucket())
+                .scope(location.scope())
+                .collection(location.collection());
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (System.nanoTime() < deadline) {
+            try {
+                collection.exists("__cache_build_collection_ready_probe__");
+                return;
+            } catch (Exception e) {
+                sleepBriefly();
+            }
+        }
+        throw new IllegalStateException("Timed out waiting for collection " + location.keyspace() + " to become usable");
+    }
+
+    private static void sleepBriefly() {
+        try {
+            Thread.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for collection metadata", e);
+        }
     }
 
     private static String sanitizeIndexName(String field) {

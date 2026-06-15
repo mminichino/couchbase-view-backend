@@ -1,6 +1,7 @@
 package com.codelry.util.viewer.service;
 
 import com.codelry.util.viewer.config.CollectionLocation;
+import com.codelry.util.viewer.config.ViewerProperties;
 import com.codelry.util.viewer.model.ConnectRequest;
 import com.codelry.util.viewer.model.ConnectionStatusResponse;
 import com.couchbase.client.java.Cluster;
@@ -28,12 +29,17 @@ public class CouchbaseConnectionService {
     private static final Logger log = LoggerFactory.getLogger(CouchbaseConnectionService.class);
 
     private final ReentrantLock lock = new ReentrantLock();
+    private final ViewerProperties properties;
 
     private Cluster cluster;
     private ReactiveCluster reactiveCluster;
     private ConnectRequest activeRequest;
     private ConnectionStatusResponse status = ConnectionStatusResponse.disconnected();
     private Instant connectedAt;
+
+    public CouchbaseConnectionService(ViewerProperties properties) {
+        this.properties = properties;
+    }
 
     public Mono<ConnectionStatusResponse> connect(ConnectRequest request) {
         return Mono.fromCallable(() -> connectBlocking(request))
@@ -56,6 +62,18 @@ public class CouchbaseConnectionService {
                 throw new CouchbaseNotConnectedException();
             }
             return cluster;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public ReactiveCluster requireReactiveCluster() {
+        lock.lock();
+        try {
+            if (status.state() != ConnectionStatusResponse.ConnectionState.CONNECTED || reactiveCluster == null) {
+                throw new CouchbaseNotConnectedException();
+            }
+            return reactiveCluster;
         } finally {
             lock.unlock();
         }
@@ -131,6 +149,8 @@ public class CouchbaseConnectionService {
 
     private ClusterEnvironment buildEnvironment(ConnectRequest request) {
         ClusterEnvironment.Builder builder = ClusterEnvironment.builder();
+        int kvConnections = properties.cacheBuild().kvConnections();
+        builder.ioConfig(io -> io.numKvConnections(kvConnections));
         if (request.sslEnabled()) {
             builder.securityConfig(security -> {
                 security.enableTls(true);

@@ -2,13 +2,20 @@
 
 import type { PerformanceMetrics } from "@/lib/types";
 
+export interface PerfStat {
+  label: string;
+  value: string;
+}
+
 export interface PerfEntry {
   label: string;
   metrics: PerformanceMetrics;
+  /** Non-duration stats (counts, throughput, etc.) rendered alongside timings. */
+  stats?: PerfStat[];
 }
 
 function formatMs(ms: number) {
-  if (ms < 1000) return `${ms} ms`;
+  if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
@@ -56,6 +63,21 @@ export function PerformancePane({ entries }: { entries: PerfEntry[] }) {
                   ),
                 )}
               </div>
+              {entry.stats && entry.stats.length > 0 && (
+                <div className="mt-1 space-y-0.5 border-t border-slate-800/70 pt-1">
+                  {entry.stats.map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="flex items-center justify-between text-slate-500"
+                    >
+                      <span className="truncate">{stat.label}</span>
+                      <span className="font-mono text-slate-300">
+                        {stat.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ))
         )}

@@ -125,15 +125,19 @@ public class SQLQueryService {
                 .subscribeOn(Schedulers.boundedElastic());
     }
 
-    private static String buildSelectIdsStatement(CollectionLocation location, Map<String, String> filters) {
+    static String buildSelectIdsStatement(CollectionLocation location, Map<String, String> filters) {
         StringBuilder where = new StringBuilder();
         int index = 0;
         for (Map.Entry<String, String> filter : filters.entrySet()) {
             if (index++ > 0) {
                 where.append(" AND ");
             }
-            where.append('`').append(escapeIdentifier(filter.getKey())).append('`')
-                    .append(" = $filter_").append(index);
+            String field = "`" + escapeIdentifier(filter.getKey()) + "`";
+            where.append('(')
+                    .append(field).append(" = $filter_").append(index)
+                    .append(" OR ")
+                    .append(field).append(" = $filter_string_").append(index)
+                    .append(')');
         }
 
         String whereClause = filters.isEmpty() ? "" : " WHERE " + where;
@@ -144,9 +148,32 @@ public class SQLQueryService {
         JsonObject params = JsonObject.create();
         int index = 0;
         for (Map.Entry<String, String> filter : filters.entrySet()) {
-            params.put("filter_" + (++index), filter.getValue());
+            String value = filter.getValue().trim();
+            params.put("filter_" + (++index), typedFilterValue(value));
+            params.put("filter_string_" + index, value);
         }
         return params.toMap();
+    }
+
+    private static Object typedFilterValue(String value) {
+        if ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value)) {
+            return Boolean.parseBoolean(value);
+        }
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException ignored) {
+            // Try wider/decimal numeric forms below.
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException ignored) {
+            // Try decimal numeric forms below.
+        }
+        try {
+            return Double.parseDouble(value);
+        } catch (NumberFormatException ignored) {
+            return value;
+        }
     }
 
     static String escapeIdentifier(String identifier) {

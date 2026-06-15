@@ -13,6 +13,8 @@ import reactor.core.publisher.Mono;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
 
 @Service
 public class CacheService {
@@ -41,28 +43,36 @@ public class CacheService {
         PerformanceMetrics.Builder metricsBuilder = PerformanceMetrics.builder();
         var dataLocation = connectionService.dataLocation();
         var cacheLocation = connectionService.cacheLocation();
-        ReactiveCollection dataCollection = connectionService.requireDataCollection();
-        ReactiveCollection cacheCollection = connectionService.requireCacheCollection();
+
+        int concurrency = properties.cacheBuild().concurrency();
+        int prefetch = properties.cacheBuild().queryPrefetch();
+        Set<String> discoveredFields = ConcurrentHashMap.newKeySet();
+        LongAdder copied = new LongAdder();
 
         long clearStart = System.nanoTime();
         return indexService.clearCacheCollection(cacheLocation)
                 .doOnSuccess(v -> metricsBuilder.record("clearCache", elapsedMs(clearStart)))
-                .thenMany(queryService.selectDocumentIds(dataLocation, filters))
-                .flatMap(id -> copyDocument(id, dataCollection, cacheCollection, dataLocation, cacheLocation, metricsBuilder),
-                        properties.cacheBuild().concurrency())
-                .reduce(new CopyResult(), CopyResult::merge)
-                .defaultIfEmpty(new CopyResult())
-                .flatMap(result -> {
+                .then(Mono.defer(() -> {
+                    long copyStart = System.nanoTime();
+                    ReactiveCollection dataCollection = connectionService.requireDataCollection();
+                    ReactiveCollection cacheCollection = connectionService.requireCacheCollection();
+                    return queryService.selectDocumentIds(dataLocation, filters)
+                            .flatMap(id -> copyDocument(id, dataCollection, cacheCollection, dataLocation,
+                                            cacheLocation, discoveredFields, copied),
+                                    concurrency, prefetch)
+                            .then()
+                            .doOnSuccess(v -> metricsBuilder.record("copyDocuments", elapsedMs(copyStart)));
+                }))
+                .then(Mono.defer(() -> {
                     long indexStart = System.nanoTime();
-                    return indexService.createFieldIndexes(cacheLocation, result.fields())
-                            .doOnSuccess(v -> metricsBuilder.record("createIndexes", elapsedMs(indexStart)))
-                            .thenReturn(result);
-                })
-                .map(result -> new BuildCacheResponse(
-                        result.documentCount(),
-                        result.fields().stream().sorted().toList(),
+                    return indexService.createFieldIndexes(cacheLocation, discoveredFields)
+                            .doOnSuccess(v -> metricsBuilder.record("createIndexes", elapsedMs(indexStart)));
+                }))
+                .then(Mono.fromSupplier(() -> new BuildCacheResponse(
+                        copied.sum(),
+                        discoveredFields.stream().sorted().toList(),
                         metricsBuilder.build()
-                ));
+                )));
     }
 
     public Mono<CacheStatsResponse> getStats() {
@@ -70,37 +80,30 @@ public class CacheService {
                 .map(CacheStatsResponse::new);
     }
 
-    private Mono<CopyResult> copyDocument(
+    private Mono<Void> copyDocument(
             String id,
             ReactiveCollection dataCollection,
             ReactiveCollection cacheCollection,
             CollectionLocation dataLocation,
             CollectionLocation cacheLocation,
-            PerformanceMetrics.Builder metricsBuilder
+            Set<String> discoveredFields,
+            LongAdder copied
     ) {
         return metrics.timed("get", dataLocation.collection(), dataCollection.get(id))
                 .flatMap(dataResult -> {
-                    Set<String> fields = FieldDiscovery.discoverFields(dataResult.contentAsObject());
+                    var document = dataResult.contentAsObject();
+                    discoveredFields.addAll(FieldDiscovery.discoverFields(document));
                     return metrics.timed("upsert", cacheLocation.collection(),
-                                    cacheCollection.upsert(id, dataResult.contentAsObject(), UpsertOptions.upsertOptions()))
-                            .thenReturn(new CopyResult(1, fields));
+                                    cacheCollection.upsert(id, document, UpsertOptions.upsertOptions()))
+                            .doOnSuccess(r -> {
+                                copied.increment();
+                                metrics.incrementCounter("couchbase.documents.copied", cacheLocation.collection());
+                            });
                 })
-                .doOnSuccess(r -> metrics.incrementCounter("couchbase.documents.copied", cacheLocation.collection()));
+                .then();
     }
 
     private static long elapsedMs(long startNanos) {
         return (System.nanoTime() - startNanos) / 1_000_000;
-    }
-
-    private record CopyResult(long documentCount, Set<String> fields) {
-        CopyResult() {
-            this(0, Set.of());
-        }
-
-        CopyResult merge(CopyResult other) {
-            var merged = new java.util.HashSet<>(fields);
-            merged.addAll(other.fields);
-            return new CopyResult(documentCount + other.documentCount, merged);
-        }
     }
 }

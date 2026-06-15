@@ -4,7 +4,12 @@ spring:
 
 viewer:
   cache-build:
-    concurrency: 32
+    # Documents copied in-flight concurrently during a cache build.
+    concurrency: 256
+    # KV sockets opened per node; raises IO parallelism for concurrent upserts.
+    kv-connections: 4
+    # Query rows buffered ahead of the copy stage while streaming documents.
+    query-prefetch: 512
 
 server:
   port: 8090

@@ -1,12 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiRequestError, connect, getConnectionStatus } from "@/lib/api";
 import type {
   ConnectRequest,
   ConnectionState,
   ConnectionStatusResponse,
 } from "@/lib/types";
+import {
+  INITIAL_CONNECTION_FORM,
+  clearConnectionForm,
+  loadConnectionForm,
+  saveConnectionForm,
+  type ConnectionFormState,
+} from "@/lib/session";
 import { Spinner } from "./ui/Spinner";
 import { ErrorBanner } from "./ui/ErrorBanner";
 
@@ -40,33 +47,9 @@ const STATUS_META: Record<
   },
 };
 
-interface FormState {
-  connectionString: string;
-  username: string;
-  password: string;
-  sslEnabled: boolean;
-  trustCertificate: string;
-  dataBucket: string;
-  dataScope: string;
-  dataCollection: string;
-  cacheBucket: string;
-  cacheScope: string;
-  cacheCollection: string;
-}
+type FormState = ConnectionFormState;
 
-const INITIAL_FORM: FormState = {
-  connectionString: "couchbase://localhost",
-  username: "Administrator",
-  password: "",
-  sslEnabled: false,
-  trustCertificate: "",
-  dataBucket: "",
-  dataScope: "_default",
-  dataCollection: "_default",
-  cacheBucket: "",
-  cacheScope: "_default",
-  cacheCollection: "cache",
-};
+const INITIAL_FORM: FormState = INITIAL_CONNECTION_FORM;
 
 function StatusBadge({ state }: { state: ConnectionState }) {
   const meta = STATUS_META[state] ?? STATUS_META.DISCONNECTED;
@@ -114,6 +97,8 @@ export function ConnectionBar({
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(true);
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   const applyStatus = useCallback(
     (next: ConnectionStatusResponse) => {
@@ -122,6 +107,86 @@ export function ConnectionBar({
     },
     [onStatusChange],
   );
+
+  const connectWith = useCallback(
+    async (current: FormState) => {
+      setError("");
+      setConnecting(true);
+      applyStatus({
+        ...statusRef.current,
+        state: "CONNECTING",
+        message: "Connecting",
+      });
+      const dataCollection = {
+        bucket: current.dataBucket.trim(),
+        scope: current.dataScope.trim(),
+        collection: current.dataCollection.trim(),
+      };
+      const payload: ConnectRequest = {
+        connectionString: current.connectionString.trim(),
+        username: current.username.trim(),
+        password: current.password,
+        sslEnabled: current.sslEnabled,
+        trustCertificate: current.trustCertificate.trim() || null,
+        dataCollection,
+        // The cache collection is no longer used by the UI, but the backend
+        // contract still requires it; mirror the data collection to satisfy it.
+        cacheCollection: dataCollection,
+      };
+      try {
+        const next = await connect(payload);
+        applyStatus(next);
+        if (next.state === "CONNECTED") {
+          setExpanded(false);
+          saveConnectionForm(current);
+        }
+        if (next.state === "FAILED") {
+          setError(next.message ?? "Connection failed");
+        }
+      } catch (err) {
+        const message =
+          err instanceof ApiRequestError
+            ? err.message
+            : "Unexpected error while connecting";
+        setError(message);
+        applyStatus({ ...statusRef.current, state: "FAILED", message });
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [applyStatus],
+  );
+
+  // Rehydrate the saved session, then auto-reconnect if the backend isn't
+  // already holding a live connection.
+  useEffect(() => {
+    const saved = loadConnectionForm();
+    if (saved) setForm(saved);
+    let active = true;
+    (async () => {
+      try {
+        const current = await getConnectionStatus();
+        if (!active) return;
+        applyStatus(current);
+        if (current.state === "CONNECTED") {
+          setExpanded(false);
+          return;
+        }
+        if (saved && saved.dataBucket.trim()) {
+          await connectWith(saved);
+        }
+      } catch {
+        if (active && saved && saved.dataBucket.trim()) {
+          await connectWith(saved);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // Run once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Poll the backend status endpoint so the indicator stays accurate.
   useEffect(() => {
@@ -134,7 +199,6 @@ export function ConnectionBar({
         // Silent: polling failures shouldn't spam the UI; the badge stays as-is.
       }
     };
-    poll();
     const id = setInterval(poll, 5000);
     return () => {
       active = false;
@@ -147,43 +211,12 @@ export function ConnectionBar({
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
-    setConnecting(true);
-    applyStatus({ ...status, state: "CONNECTING", message: "Connecting" });
-    const payload: ConnectRequest = {
-      connectionString: form.connectionString.trim(),
-      username: form.username.trim(),
-      password: form.password,
-      sslEnabled: form.sslEnabled,
-      trustCertificate: form.trustCertificate.trim() || null,
-      dataCollection: {
-        bucket: form.dataBucket.trim(),
-        scope: form.dataScope.trim(),
-        collection: form.dataCollection.trim(),
-      },
-      cacheCollection: {
-        bucket: form.cacheBucket.trim(),
-        scope: form.cacheScope.trim(),
-        collection: form.cacheCollection.trim(),
-      },
-    };
-    try {
-      const next = await connect(payload);
-      applyStatus(next);
-      if (next.state === "CONNECTED") setExpanded(false);
-      if (next.state === "FAILED") {
-        setError(next.message ?? "Connection failed");
-      }
-    } catch (err) {
-      const message =
-        err instanceof ApiRequestError
-          ? err.message
-          : "Unexpected error while connecting";
-      setError(message);
-      applyStatus({ ...status, state: "FAILED", message });
-    } finally {
-      setConnecting(false);
-    }
+    await connectWith(form);
+  };
+
+  const handleForget = () => {
+    clearConnectionForm();
+    setForm(INITIAL_FORM);
   };
 
   const connected = status.state === "CONNECTED";
@@ -265,59 +298,31 @@ export function ConnectionBar({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <fieldset className="rounded-lg border border-slate-800 p-3">
-              <legend className="px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                Data Collection
-              </legend>
-              <div className="grid grid-cols-3 gap-2">
-                <Field
-                  label="Bucket"
-                  value={form.dataBucket}
-                  onChange={(e) => update("dataBucket", e.target.value)}
-                  required
-                />
-                <Field
-                  label="Scope"
-                  value={form.dataScope}
-                  onChange={(e) => update("dataScope", e.target.value)}
-                  required
-                />
-                <Field
-                  label="Collection"
-                  value={form.dataCollection}
-                  onChange={(e) => update("dataCollection", e.target.value)}
-                  required
-                />
-              </div>
-            </fieldset>
-
-            <fieldset className="rounded-lg border border-slate-800 p-3">
-              <legend className="px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                Cache Collection
-              </legend>
-              <div className="grid grid-cols-3 gap-2">
-                <Field
-                  label="Bucket"
-                  value={form.cacheBucket}
-                  onChange={(e) => update("cacheBucket", e.target.value)}
-                  required
-                />
-                <Field
-                  label="Scope"
-                  value={form.cacheScope}
-                  onChange={(e) => update("cacheScope", e.target.value)}
-                  required
-                />
-                <Field
-                  label="Collection"
-                  value={form.cacheCollection}
-                  onChange={(e) => update("cacheCollection", e.target.value)}
-                  required
-                />
-              </div>
-            </fieldset>
-          </div>
+          <fieldset className="rounded-lg border border-slate-800 p-3">
+            <legend className="px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+              Data Collection
+            </legend>
+            <div className="grid grid-cols-3 gap-2">
+              <Field
+                label="Bucket"
+                value={form.dataBucket}
+                onChange={(e) => update("dataBucket", e.target.value)}
+                required
+              />
+              <Field
+                label="Scope"
+                value={form.dataScope}
+                onChange={(e) => update("dataScope", e.target.value)}
+                required
+              />
+              <Field
+                label="Collection"
+                value={form.dataCollection}
+                onChange={(e) => update("dataCollection", e.target.value)}
+                required
+              />
+            </div>
+          </fieldset>
 
           {form.sslEnabled && (
             <label className="flex flex-col gap-1">
@@ -342,6 +347,13 @@ export function ConnectionBar({
                 Connected at {new Date(status.connectedAt).toLocaleString()}
               </span>
             )}
+            <button
+              type="button"
+              onClick={handleForget}
+              className="rounded-md border border-slate-700 bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-slate-100"
+            >
+              Forget session
+            </button>
             <button
               type="submit"
               disabled={connecting}

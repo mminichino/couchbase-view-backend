@@ -1,0 +1,36 @@
+services:
+  backend:
+    image: gradle:9.3.1-jdk17
+    container_name: view-backend
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace
+      - gradle_cache:/home/gradle/.gradle
+    command: ./gradlew bootRun
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: "9084"
+    ports:
+      - "9084:9084"
+    restart: unless-stopped
+
+  frontend:
+    image: node:22-alpine
+    container_name: view-app
+    working_dir: /app
+    volumes:
+      - ./app:/app
+      - node_modules_cache:/app/node_modules
+    command: sh -c "npm ci && npm run dev -- -p 8088 --hostname 0.0.0.0"
+    environment:
+      BACKEND_URL: http://view-backend:9084
+    ports:
+      - "8088:8088"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  gradle_cache:
+  node_modules_cache:

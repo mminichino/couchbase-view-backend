@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConnectionBar } from "@/components/ConnectionBar";
 import { FilterPanel } from "@/components/FilterPanel";
 import { PerformancePane, type PerfEntry } from "@/components/PerformancePane";
@@ -8,34 +8,23 @@ import { DataTable } from "@/components/DataTable";
 import { Pagination } from "@/components/Pagination";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { Spinner } from "@/components/ui/Spinner";
-import {
-  ApiRequestError,
-  buildCache,
-  getIndexedFields,
-  getPage,
-} from "@/lib/api";
+import { ApiRequestError, getIndexedFields, streamDocuments } from "@/lib/api";
+import { getDocumentStore } from "@/lib/db";
 import type {
   ConnectionStatusResponse,
-  DocumentRecord,
+  PageSizeOption,
+  PerformanceMetrics,
 } from "@/lib/types";
 
 const MAX_PERF_ENTRIES = 8;
 
-function mergeColumns(base: string[], docs: DocumentRecord[]): string[] {
-  const seen = new Set(base);
-  const merged = [...base];
-  for (const doc of docs) {
-    for (const key of Object.keys(doc)) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(key);
-      }
-    }
-  }
-  return merged;
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
 }
 
 export default function Home() {
+  const store = getDocumentStore();
+
   const [status, setStatus] = useState<ConnectionStatusResponse | null>(null);
   const connected = status?.state === "CONNECTED";
 
@@ -47,21 +36,26 @@ export default function Home() {
   // Filter values keyed by field name.
   const [filters, setFilters] = useState<Record<string, string>>({});
 
-  // Table / paging state.
+  // Table state. Documents live in IndexedDB; only ordered ids + the visible
+  // window are held in memory.
   const [columns, setColumns] = useState<string[]>([]);
-  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [orderedIds, setOrderedIds] = useState<string[]>([]);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
-  const [totalDocuments, setTotalDocuments] = useState(0);
+  const [pageSize, setPageSize] = useState<PageSizeOption>("All");
   const [sortField, setSortField] = useState("");
   const [ascending, setAscending] = useState(true);
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchEpoch, setSearchEpoch] = useState(0);
+  const [matchedCount, setMatchedCount] = useState(0);
+  const [loadedCount, setLoadedCount] = useState(0);
 
   // Async UI state.
-  const [searching, setSearching] = useState(false);
-  const [pageLoading, setPageLoading] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const [tableBusy, setTableBusy] = useState(false);
   const [tableError, setTableError] = useState("");
   const [perfEntries, setPerfEntries] = useState<PerfEntry[]>([]);
+
+  const abortRef = useRef<AbortController | null>(null);
 
   const pushPerf = useCallback((entry: PerfEntry) => {
     setPerfEntries((prev) => [entry, ...prev].slice(0, MAX_PERF_ENTRIES));
@@ -96,41 +90,18 @@ export default function Home() {
     }
   }, [connected, loadFields]);
 
+  useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
+
   const handleStatusChange = useCallback(
     (next: ConnectionStatusResponse) => setStatus(next),
     [],
   );
 
-  const fetchPage = useCallback(
-    async (opts: {
-      page: number;
-      pageSize: number;
-      sortField: string;
-      ascending: boolean;
-    }) => {
-      setPageLoading(true);
-      setTableError("");
-      try {
-        const res = await getPage(opts);
-        setDocuments(res.documents ?? []);
-        setTotalDocuments(res.totalDocuments ?? 0);
-        setPage(res.page);
-        setPageSize(res.pageSize);
-        setSortField(res.sortField);
-        setAscending(res.ascending);
-        setColumns((prev) => mergeColumns(prev, res.documents ?? []));
-        pushPerf({ label: `Page ${res.page}`, metrics: res.metrics });
-      } catch (err) {
-        const message =
-          err instanceof ApiRequestError
-            ? err.message
-            : "Failed to fetch page data";
-        setTableError(message);
-      } finally {
-        setPageLoading(false);
-      }
-    },
-    [pushPerf],
+  const loadRows = useCallback(
+    (ids: string[]) => store.getByIds(ids),
+    [store],
   );
 
   const handleSearch = useCallback(async () => {
@@ -138,70 +109,178 @@ export default function Home() {
       Object.entries(filters).filter(([, v]) => v.trim() !== ""),
     );
     if (Object.keys(activeFilters).length === 0) {
-      setTableError(
-        "Enter at least one filter value before searching to build the cache.",
-      );
+      setTableError("Enter at least one filter value before searching.");
       return;
     }
 
-    setSearching(true);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setStreaming(true);
+    setHasSearched(true);
     setTableError("");
+    setColumns([]);
+    setOrderedIds([]);
+    setMatchedCount(0);
+    setLoadedCount(0);
+    setPage(1);
+    setSearchEpoch((n) => n + 1);
+
+    const arrivalIds: string[] = [];
+    const columnSet = new Set<string>();
+    let baseColumns: string[] = [];
+    let endMetrics: PerformanceMetrics | undefined;
+    let streamed = 0;
+    let firstRowMs = 0;
+    let writeMs = 0;
+    const started = performance.now();
+
     try {
-      const build = await buildCache(activeFilters);
-      pushPerf({ label: "Build cache", metrics: build.metrics });
+      await store.clear();
 
-      const baseColumns = build.indexedFields ?? [];
-      setColumns(baseColumns);
+      await streamDocuments(activeFilters, {
+        signal: controller.signal,
+        onMeta: (meta) => {
+          baseColumns = meta.indexedFields;
+          for (const field of meta.indexedFields) columnSet.add(field);
+          setColumns([...columnSet]);
+          setMatchedCount(meta.total);
+        },
+        onBatch: async (docs) => {
+          const writeStart = performance.now();
+          await store.putBatch(docs);
+          writeMs += performance.now() - writeStart;
+          if (firstRowMs === 0) firstRowMs = performance.now() - started;
+          for (const doc of docs) {
+            arrivalIds.push(doc.id);
+            for (const key of Object.keys(doc.data)) columnSet.add(key);
+          }
+          setColumns([...columnSet]);
+          setLoadedCount(arrivalIds.length);
+          setOrderedIds([...arrivalIds]);
+        },
+        onEnd: (end) => {
+          endMetrics = end.metrics;
+          streamed = end.streamed;
+        },
+      });
 
-      // Choose a valid sort field for the first page.
+      // Apply the default sort now that every document is in IndexedDB.
       const nextSort =
-        sortField && baseColumns.includes(sortField)
+        sortField && columnSet.has(sortField)
           ? sortField
-          : (baseColumns[0] ?? Object.keys(activeFilters)[0]);
+          : (baseColumns[0] ?? "");
+      setSortField(nextSort);
+      setAscending(true);
 
-      setHasSearched(true);
-      await fetchPage({
-        page: 1,
-        pageSize,
-        sortField: nextSort,
-        ascending: true,
+      const sortStart = performance.now();
+      const ordered = await store.orderedIds(nextSort, true);
+      const sortMs = performance.now() - sortStart;
+      setOrderedIds(ordered);
+
+      const totalMs = performance.now() - started;
+      const throughput =
+        totalMs > 0 ? Math.round((streamed / totalMs) * 1000) : 0;
+
+      pushPerf({
+        label: "Stream → IndexedDB",
+        metrics: {
+          totalDurationMs: Math.round(totalMs),
+          operationDurationsMs: {
+            ...(endMetrics?.operationDurationsMs ?? {}),
+            timeToFirstRow: Math.round(firstRowMs),
+            writeIndexedDB: Math.round(writeMs),
+            sortIndexedDB: Math.round(sortMs),
+          },
+        },
+        stats: [
+          { label: "Documents", value: streamed.toLocaleString() },
+          { label: "Throughput", value: `${throughput.toLocaleString()} docs/s` },
+        ],
       });
     } catch (err) {
+      if (isAbortError(err)) return;
       const message =
         err instanceof ApiRequestError
           ? err.message
-          : "Failed to build cache";
+          : "Failed to stream documents";
       setTableError(message);
-      setHasSearched(true);
     } finally {
-      setSearching(false);
+      if (abortRef.current === controller) {
+        setStreaming(false);
+        abortRef.current = null;
+      }
     }
-  }, [filters, sortField, pageSize, fetchPage, pushPerf]);
+  }, [filters, sortField, store, pushPerf]);
 
   const handleSort = useCallback(
-    (field: string) => {
-      if (!hasSearched) return;
+    async (field: string) => {
+      if (!hasSearched || streaming) return;
       const nextAscending = field === sortField ? !ascending : true;
-      fetchPage({ page: 1, pageSize, sortField: field, ascending: nextAscending });
+      setTableBusy(true);
+      try {
+        const sortStart = performance.now();
+        const ordered = await store.orderedIds(field, nextAscending);
+        const sortMs = performance.now() - sortStart;
+        setSortField(field);
+        setAscending(nextAscending);
+        setOrderedIds(ordered);
+        setPage(1);
+        pushPerf({
+          label: `Sort: ${field}`,
+          metrics: {
+            totalDurationMs: Math.round(sortMs),
+            operationDurationsMs: { sortIndexedDB: Math.round(sortMs) },
+          },
+          stats: [{ label: "Rows", value: ordered.length.toLocaleString() }],
+        });
+      } finally {
+        setTableBusy(false);
+      }
     },
-    [hasSearched, sortField, ascending, pageSize, fetchPage],
+    [hasSearched, streaming, sortField, ascending, store, pushPerf],
   );
 
   const handlePageChange = useCallback(
-    (nextPage: number) => {
-      if (!hasSearched || !sortField) return;
-      fetchPage({ page: nextPage, pageSize, sortField, ascending });
+    async (nextPage: number) => {
+      if (!hasSearched || streaming || pageSize === "All") return;
+      setTableBusy(true);
+      try {
+        const offset = (nextPage - 1) * pageSize;
+        const ids = orderedIds.slice(offset, offset + pageSize);
+        const queryStart = performance.now();
+        await store.getByIds(ids);
+        const queryMs = performance.now() - queryStart;
+        setPage(nextPage);
+        pushPerf({
+          label: `Page ${nextPage}`,
+          metrics: {
+            totalDurationMs: Math.round(queryMs),
+            operationDurationsMs: { queryIndexedDB: Math.round(queryMs) },
+          },
+          stats: [{ label: "Rows", value: ids.length.toLocaleString() }],
+        });
+      } finally {
+        setTableBusy(false);
+      }
     },
-    [hasSearched, sortField, pageSize, ascending, fetchPage],
+    [hasSearched, streaming, pageSize, orderedIds, store, pushPerf],
   );
 
   const handlePageSizeChange = useCallback(
-    (size: number) => {
-      if (!hasSearched || !sortField) return;
-      fetchPage({ page: 1, pageSize: size, sortField, ascending });
+    (size: PageSizeOption) => {
+      setPageSize(size);
+      setPage(1);
     },
-    [hasSearched, sortField, ascending, fetchPage],
+    [],
   );
+
+  const viewIds = useMemo(() => {
+    if (pageSize === "All") return orderedIds;
+    const offset = (page - 1) * pageSize;
+    return orderedIds.slice(offset, offset + pageSize);
+  }, [orderedIds, page, pageSize]);
 
   return (
     <div className="flex h-screen flex-col">
@@ -228,12 +307,12 @@ export default function Home() {
           <button
             type="button"
             onClick={handleSearch}
-            disabled={!connected || searching}
+            disabled={!connected || streaming}
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/20 transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {searching ? (
+            {streaming ? (
               <>
-                <Spinner /> Building cache…
+                <Spinner /> Streaming…
               </>
             ) : (
               <>
@@ -259,9 +338,11 @@ export default function Home() {
             <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-300">
               Records
             </h2>
-            {pageLoading && (
+            {streaming && (
               <span className="flex items-center gap-1.5 text-xs text-slate-400">
-                <Spinner className="h-3 w-3" /> Loading
+                <Spinner className="h-3 w-3" /> Streaming{" "}
+                {loadedCount.toLocaleString()}
+                {matchedCount > 0 ? ` / ${matchedCount.toLocaleString()}` : ""}
               </span>
             )}
           </div>
@@ -276,20 +357,23 @@ export default function Home() {
           )}
 
           <DataTable
-            documents={documents}
             columns={columns}
+            viewIds={viewIds}
+            loadRows={loadRows}
             sortField={sortField}
             ascending={ascending}
-            loading={pageLoading || searching}
+            loading={tableBusy}
+            streaming={streaming}
             hasSearched={hasSearched}
+            searchEpoch={searchEpoch}
             onSort={handleSort}
           />
 
           <Pagination
             page={page}
             pageSize={pageSize}
-            totalDocuments={totalDocuments}
-            disabled={!hasSearched || pageLoading || searching}
+            totalDocuments={orderedIds.length}
+            disabled={!hasSearched || streaming}
             onPageChange={handlePageChange}
             onPageSizeChange={handlePageSizeChange}
           />

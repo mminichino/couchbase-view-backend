@@ -51,7 +51,7 @@ public class PageService {
         long fetchStart = System.nanoTime();
         Mono<List<JsonNode>> documents = pageIds
                 .concatMap(id -> metrics.timed("get", cacheLocation.collection(), cacheCollection.get(id))
-                        .map(result -> objectMapper.<JsonNode>valueToTree(result.contentAsObject())))
+                        .map(result -> objectMapper.<JsonNode>valueToTree(result.contentAsObject().toMap())))
                 .collectList()
                 .doOnSuccess(docs -> metricsBuilder.record("fetchDocuments", elapsedMs(fetchStart)));
 

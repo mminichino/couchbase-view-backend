@@ -50,6 +50,21 @@ export interface BuildCacheResponse {
 
 export type DocumentRecord = Record<string, unknown>;
 
+/** Leading message of a document stream describing the result set. */
+export interface StreamMeta {
+  total: number;
+  indexedFields: string[];
+}
+
+/** Terminating message of a document stream carrying backend timings. */
+export interface StreamEnd {
+  streamed: number;
+  metrics: PerformanceMetrics;
+}
+
+/** Rows-per-page options; "All" virtualizes the entire result set. */
+export type PageSizeOption = number | "All";
+
 export interface PageResponse {
   page: number;
   pageSize: number;
