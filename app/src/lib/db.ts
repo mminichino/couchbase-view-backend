@@ -1,7 +1,6 @@
 import { openDB, type IDBPDatabase } from "idb";
 import type { DocumentRecord } from "./types";
 
-const DB_NAME = "couchbase-viewer";
 const DB_VERSION = 1;
 const STORE = "documents";
 
@@ -29,18 +28,26 @@ function compareValues(a: unknown, b: unknown): number {
   return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
 }
 
+const DB_NAME_PREFIX = "couchbase-viewer";
+
+function dbName(tabId: string): string {
+  return `${DB_NAME_PREFIX}-${tabId}`;
+}
+
 /**
  * Persistent, browser-side document store backed by IndexedDB. It replaces the
  * server-side cache collection: streamed documents are written here in batches,
  * and the table re-queries it on sort/filter/page rather than re-fetching from
- * the backend.
+ * the backend. Each viewer tab gets its own database so searches are isolated.
  */
 export class DocumentStore {
   private dbPromise: Promise<IDBPDatabase> | null = null;
 
+  constructor(private readonly tabId: string) {}
+
   private db(): Promise<IDBPDatabase> {
     if (!this.dbPromise) {
-      this.dbPromise = openDB(DB_NAME, DB_VERSION, {
+      this.dbPromise = openDB(dbName(this.tabId), DB_VERSION, {
         upgrade(db) {
           if (!db.objectStoreNames.contains(STORE)) {
             db.createObjectStore(STORE, { keyPath: "id" });
@@ -107,12 +114,18 @@ export class DocumentStore {
   }
 }
 
-/** Shared singleton store instance for the app. */
-let sharedStore: DocumentStore | null = null;
+/** Per-tab store instances keyed by tab id. */
+const stores = new Map<string, DocumentStore>();
 
-export function getDocumentStore(): DocumentStore {
-  if (!sharedStore) {
-    sharedStore = new DocumentStore();
+export function getDocumentStore(tabId: string): DocumentStore {
+  let store = stores.get(tabId);
+  if (!store) {
+    store = new DocumentStore(tabId);
+    stores.set(tabId, store);
   }
-  return sharedStore;
+  return store;
+}
+
+export function releaseDocumentStore(tabId: string): void {
+  stores.delete(tabId);
 }
